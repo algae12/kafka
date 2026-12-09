@@ -98,10 +98,9 @@ type FetchResidual = [
   offsetsEpoch: number
 ]
 
-// The part of the internal state of a Readable which holds its queue. Node.js has no API to remove items from it.
-type ReadableQueue = {
-  _readableState: { buffer: { topic: string; partition: number }[]; bufferIndex: number; length: number }
-}
+type QueuedItem<Key, Value, HeaderKey, HeaderValue> =
+  | Message<Key, Value, HeaderKey, HeaderValue>
+  | MessagesBatch<Key, Value, HeaderKey, HeaderValue>
 
 /*
   The messages which are pushed to the stream.
@@ -281,6 +280,11 @@ export class MessagesStream<
   #partitionsEpochs: Map<string, number>
   #inflightNodes: Map<number, { startedAt: number }>
   #residuals: FetchResidual[]
+  // The messages wait here and not in the Readable, which cannot give any back. It gets one each time it asks.
+  #queue: QueuedItem<Key, Value, HeaderKey, HeaderValue>[]
+  #queueHighWaterMark: number
+  #itemWanted: boolean
+  #ended: boolean
   #partitionBackoffs: Map<string, NodeJS.Timeout>
   #pendingDeserializations: number
   #backoffFetchPending: boolean
@@ -374,7 +378,11 @@ export class MessagesStream<
     const highWaterMark =
       maxFetches ?? (batchSize ? Math.ceil(messagesHighWaterMark / batchSize) : messagesHighWaterMark)
 
-    super({ objectMode: true, highWaterMark })
+    super({ objectMode: true, highWaterMark: 0 })
+    this.#queue = []
+    this.#queueHighWaterMark = highWaterMark
+    this.#itemWanted = false
+    this.#ended = false
     this[kInstance] = currentInstance++
     this[kConnections] = consumer[kCreateConnectionPool](context)
     this.#consumer = consumer
@@ -767,6 +775,11 @@ export class MessagesStream<
       }
 
       callback(error ?? undefined)
+
+      // With a highWaterMark of 0, Node.js does not ask again for a consumer which started before this point
+      if (!error && this.readableFlowing === false) {
+        this._read()
+      }
     })
   }
 
@@ -791,8 +804,51 @@ export class MessagesStream<
     })
   }
 
+  // @ts-expect-error - Readable declares it as a property
+  get readableLength (): number {
+    // @ts-expect-error - Same as above
+    return super.readableLength + this.#queue.length
+  }
+
+  // @ts-expect-error - Readable declares it as a property
+  get readableHighWaterMark (): number {
+    return this.#queueHighWaterMark
+  }
+
+  push (item: QueuedItem<Key, Value, HeaderKey, HeaderValue> | null): boolean {
+    if (item === null) {
+      this.#ended = true
+    } else {
+      this.#queue.push(item)
+    }
+
+    this.#supply()
+    return this.readableLength < this.#queueHighWaterMark
+  }
+
   _read () {
-    this.#fetch()
+    this.#itemWanted = true
+    this.#supply()
+
+    if (this.#queue.length < this.#queueHighWaterMark) {
+      this.#fetch()
+    }
+  }
+
+  // Gives the Readable the item it asked for, or the end of the stream once the queue is empty.
+  // When it is flowing and holds nothing it emits the item at once, so it gets it without asking.
+  #supply (): void {
+    if (!this.#itemWanted && !(this.readableFlowing && this.readableLength === this.#queue.length)) {
+      return
+    }
+
+    if (this.#queue.length > 0) {
+      this.#itemWanted = false
+      super.push(this.#queue.shift())
+    } else if (this.#ended) {
+      this.#itemWanted = false
+      super.push(null)
+    }
   }
 
   [kResumeFetch] (): void {
@@ -2033,24 +2089,13 @@ export class MessagesStream<
 
     this.#assignedPartitions = assigned
 
+    // With manual commits, the messages still queued for a revoked partition were not committed and the new
+    // owner consumes them, so they are not delivered. With autocommit they were committed when they were queued.
     if (forgotten && !this.#autocommitEnabled) {
-      this.#discardRevokedMessages()
+      this.#queue = this.#queue.filter(({ topic, partition }) => assigned.has(partitionKey(topic, partition)))
     }
 
     return forgotten
-  }
-
-  // With manual commits, the messages still queued for a revoked partition were not committed and the new
-  // owner consumes them, so they are not delivered. With autocommit they were committed when they were queued.
-  #discardRevokedMessages (): void {
-    const state = (this as unknown as ReadableQueue)._readableState
-    const messages = state.buffer
-      .slice(state.bufferIndex)
-      .filter(({ topic, partition }) => this.#assignedPartitions.has(partitionKey(topic, partition)))
-
-    state.buffer = messages
-    state.bufferIndex = 0
-    state.length = messages.length
   }
 
   // Unknown assignments (not joined yet, or after leaving the group) mean nothing is owned.
