@@ -1819,3 +1819,45 @@ test('manual message.commit() on a stale buffered message from a revoked partiti
   strictEqual(committedPartitions.includes(0), false)
   deepStrictEqual(skipped, [{ groupId: consumer.groupId, generationId: 2, topic, partition: 0, offset: 5n }])
 })
+
+for (const assignedBack of [false, true]) {
+  test(
+    `should discard the buffered messages of a revoked partition with manual commits${assignedBack ? ' and fetch them again when it is assigned back' : ''}`,
+    { timeout: 5_000 },
+    async () => {
+      const consumer = createTwoPartitionUncommittedConsumerMock(() => 0n)
+      consumer.fetch = (_: object, callback: CallbackWithPromise<FetchResponse>) => {
+        const response = createFetchResponse(-1)
+        const partition = response.responses[0].partitions[0]
+        partition.records = [createRecordsBatch(0n, ['0', '1', '2', '3', '4'])]
+        response.responses[0].partitions.push({ ...partition, partitionIndex: 1 })
+        setImmediate(callback, null, response)
+      }
+      const stream = new MessagesStream(consumer, committedStreamOptions)
+
+      const offsets: bigint[][] = [[], []]
+      for await (const message of stream) {
+        offsets[message.partition].push(message.offset)
+
+        // The partition moves to another member while its first message is being handled
+        if (offsets[0].length === 1 && offsets[1].length === 0) {
+          strictEqual(stream.readableLength, 9)
+          assign(consumer, stream, [1])
+          strictEqual(stream.readableLength, 5)
+
+          if (assignedBack) {
+            assign(consumer, stream, [0, 1])
+            await refresh(stream)
+          }
+        }
+
+        if (offsets[assignedBack ? 0 : 1].length === (assignedBack ? 6 : 5)) {
+          break
+        }
+      }
+
+      // Nothing was committed, so a partition assigned back starts again from its first message
+      deepStrictEqual(offsets, [assignedBack ? [0n, 0n, 1n, 2n, 3n, 4n] : [0n], [0n, 1n, 2n, 3n, 4n]])
+    }
+  )
+}
