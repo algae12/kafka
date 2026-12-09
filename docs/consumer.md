@@ -32,9 +32,12 @@ The complete TypeScript type of the `Consumer` is determined by the `deserialize
 | `consumer:lag:error`              | `Error`                               | Emitted when lag calculation fails during monitoring operations.                                                                                                                             |
 
 The `consumer:group:commit:skipped` payload contains `groupId`, `generationId`, `topic`, `partition` and the
-`offset` which was not committed. After a rebalance, the messages still buffered for a revoked partition can be
-delivered and committed, but the partition now belongs to another member and the commit would overwrite its
-position. The commit is skipped instead, so the new owner consumes those messages again.
+`offset` which was not committed. After a rebalance, a message of a revoked partition which was still being
+handled can be committed, but the partition now belongs to another member and the commit would overwrite its
+position. The commit is skipped instead, so the new owner consumes that message again.
+
+With `autocommit: false`, the messages still buffered for a revoked partition are discarded, since the new owner
+consumes them. With autocommit they were already committed, so they are still delivered.
 
 The `consumer:group:lost` payload contains `groupId`, `memberId`, `generationId`, `error`, and `operation`.
 The operation is `joinGroup` or `syncGroup`, identifying the step that exhausted recovery, even when a heartbeat,

@@ -98,6 +98,11 @@ type FetchResidual = [
   offsetsEpoch: number
 ]
 
+// The part of the internal state of a Readable which holds its queue. Node.js has no API to remove items from it.
+type ReadableQueue = {
+  _readableState: { buffer: { topic: string; partition: number }[]; bufferIndex: number; length: number }
+}
+
 /*
   The messages which are pushed to the stream.
 
@@ -2027,7 +2032,25 @@ export class MessagesStream<
     }
 
     this.#assignedPartitions = assigned
+
+    if (forgotten && !this.#autocommitEnabled) {
+      this.#discardRevokedMessages()
+    }
+
     return forgotten
+  }
+
+  // With manual commits, the messages still queued for a revoked partition were not committed and the new
+  // owner consumes them, so they are not delivered. With autocommit they were committed when they were queued.
+  #discardRevokedMessages (): void {
+    const state = (this as unknown as ReadableQueue)._readableState
+    const messages = state.buffer
+      .slice(state.bufferIndex)
+      .filter(({ topic, partition }) => this.#assignedPartitions.has(partitionKey(topic, partition)))
+
+    state.buffer = messages
+    state.bufferIndex = 0
+    state.length = messages.length
   }
 
   // Unknown assignments (not joined yet, or after leaving the group) mean nothing is owned.
